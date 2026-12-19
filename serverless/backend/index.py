@@ -685,6 +685,53 @@ def _defused(text: str) -> str:
     return _EXCERPTS_TAG.sub("[excerpts tag]", text)
 
 
+# A student asking for a quiz: "quiz me", "a pop quiz", "test me" (any case).
+_QUIZ_REQUEST = re.compile(r"\b(?:pop\s+)?quiz\b|\btest\s+me\b", re.IGNORECASE)
+
+# Searched instead of the student's words for a quiz, so the passages are the course's key ideas.
+QUIZ_SEARCH = "key concepts, main ideas, definitions and arguments from the course material"
+
+QUIZ_MARKER = "Quiz question"
+QUIZ_END = "Quiz complete."
+
+QUIZ_INSTRUCTIONS = (
+    "The student asked for a quiz on what they have learned. Ask one question at a time:"
+    " write only question 1 now, starting 'Quiz question 1 of 3:'. It tests understanding or"
+    " application of the excerpts above, not word-for-word recall, and names its source, like"
+    " (Source: filename). Don't give the answer: ask the student to reply, and say you will"
+    " mark it."
+)
+
+QUIZ_ANSWER_INSTRUCTIONS = (
+    "The student is answering the last quiz question in this conversation. Mark their answer"
+    " against the excerpts above: say whether it is correct, partly correct or incorrect, and"
+    " give the right answer with its source, like (Source: filename). Then, if fewer than three"
+    " questions have been asked, ask the next one, starting 'Quiz question N of 3:' with N the"
+    " next number, and don't give its answer. After question 3 is marked, give the score out"
+    f" of 3 and end with '{QUIZ_END}'"
+)
+
+QUIZ_NO_EXCERPTS = (
+    "The student asked for a quiz, but there are no excerpts from their documents to quiz"
+    " them on. Say so in one sentence and suggest uploading or selecting their course"
+    " material. Don't write questions from general knowledge."
+)
+
+
+def is_quiz_request(message: str) -> bool:
+    """True when the student asks to be quizzed on their documents."""
+    return bool(_QUIZ_REQUEST.search(message))
+
+
+def quiz_in_progress(history: list[dict[str, Any]] | None) -> bool:
+    """True when the last answer in the conversation asked a quiz question and no score yet."""
+    for m in reversed(history or []):
+        if m.get("role") == "assistant":
+            text = str(m.get("content", ""))
+            return QUIZ_MARKER in text and QUIZ_END not in text
+    return False
+
+
 def build_messages(
     question: str,
     excerpts: list[dict[str, Any]],
@@ -693,6 +740,8 @@ def build_messages(
     system_prompt: str | None = None,
     weak_matches: bool = False,
     nothing_selected: bool = False,
+    quiz: bool = False,
+    quiz_answer: bool = False,
 ) -> list[dict[str, str]]:
     """The chat messages for one question.
 
@@ -739,6 +788,10 @@ def build_messages(
             " suggest uploading or selecting the right materials, and answer from general"
             " knowledge, labelled as such."
         )
+    if quiz:
+        context = f"{QUIZ_INSTRUCTIONS if excerpts else QUIZ_NO_EXCERPTS}\n\n{context}"
+    elif quiz_answer:
+        context = f"{QUIZ_ANSWER_INSTRUCTIONS}\n\n{context}"
     messages.append({"role": "user", "content": f"{context}\n\nQuestion: {question}"})
     return messages
 
@@ -751,6 +804,8 @@ def generate_answer(
     system_prompt: str | None = None,
     weak_matches: bool = False,
     nothing_selected: bool = False,
+    quiz: bool = False,
+    quiz_answer: bool = False,
 ) -> str:
     """Answer one question from these excerpts with the chat model."""
     messages = build_messages(
@@ -760,6 +815,8 @@ def generate_answer(
         system_prompt=system_prompt,
         weak_matches=weak_matches,
         nothing_selected=nothing_selected,
+        quiz=quiz,
+        quiz_answer=quiz_answer,
     )
     response = get_openai().chat.completions.create(
         model=chat_model or config.CHAT_MODEL,
@@ -828,9 +885,11 @@ async def chat(request: ChatRequest) -> ChatResponse:
         # An empty selection means the student unticked every document (a missing one means
         # all of them), so skip retrieval entirely, and tell the model it was their choice.
         nothing_selected = request.document_ids == []
+        quiz = is_quiz_request(request.message)
+        quiz_answer = not quiz and quiz_in_progress(request.history)
         similar: list[dict[str, Any]] = []
         if not nothing_selected:
-            query_embedding = generate_embedding(request.message)
+            query_embedding = generate_embedding(QUIZ_SEARCH if quiz else request.message)
 
             # Retrieve more candidates than we'll use
             similar = query_similar(
@@ -851,6 +910,8 @@ async def chat(request: ChatRequest) -> ChatResponse:
             system_prompt=settings.system_prompt,
             weak_matches=weak,
             nothing_selected=nothing_selected,
+            quiz=quiz,
+            quiz_answer=quiz_answer,
         )
 
         # Return sources from context_chunks (what was actually used)
